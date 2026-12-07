@@ -1,6 +1,16 @@
+/*
+ * Copyright (c) 2024-2026 Identity Plus, Inc.
+ * SPDX-License-Identifier: BSD-3-Clause-Clear
+ *
+ * Part of the Identity Plus mTLS Gateway. Use of this source code is governed by the Clear BSD
+ * License, found in the LICENSE file at the root of this repository.
+ * The license grants no patent rights.
+ */
+
 package handlers
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
@@ -14,9 +24,11 @@ import (
 	"strings"
 	"time"
 
+	selfauthority "github.com/IdentityPlus/mtls-selfauthority-go/v3"
+
 	"identity.plus/mtls-gw/global"
+	"identity.plus/mtls-gw/identity"
 	"identity.plus/mtls-gw/integrations"
-	"identity.plus/mtls-gw/mtlsid"
 	"identity.plus/mtls-gw/utils"
 
 	// "path/filepath"
@@ -30,27 +42,38 @@ import (
 )
 
 type Manager_Service struct {
-	Perimeter_APIs      map[string]*mtlsid.Perimeter_API
+	Services            *identity.Registry // the identity of every protected domain
 	certificates        map[string]*tls.Certificate
+	certificates_mu     sync.Mutex // guards certificates
 	server              *http.Server
 	running             bool
 	mu                  sync.Mutex
 	openresty           *exec.Cmd
+	openresty_mu        sync.Mutex // guards openresty
 	Updated             string
 	configuration_files []string
 	managed_services    map[string]*integrations.ServiceConfig
+
+	reload_state
 }
 
 var Manager_Service__ = Manager_Service{
-	Perimeter_APIs:   make(map[string]*mtlsid.Perimeter_API),
+	Services:         identity.New_registry(),
 	managed_services: make(map[string]*integrations.ServiceConfig),
 	running:          false,
 }
 
 func (srv *Manager_Service) Delete_Service(domain string) string {
-	delete(srv.Perimeter_APIs, domain)
+	srv.Services.Delete(domain) // also stops its rotations
+
+	srv.mu.Lock()
 	delete(srv.managed_services, domain)
+	srv.mu.Unlock()
+
+	srv.certificates_mu.Lock()
 	delete(srv.certificates, domain)
+	srv.certificates_mu.Unlock()
+
 	log.Printf("Deleting identity ...")
 	os.RemoveAll(filepath.Join(global.Config__.DataDirectory, "identity", domain))
 	log.Printf("Deleting configuration ...")
@@ -86,28 +109,30 @@ func escape_slash(path string) string {
 }
 
 func (srv *Manager_Service) authenticate_client(domain string, cert *x509.Certificate) bool {
-	var error_cause string
-	var validation__ *mtlsid.Client_Validation_Ticket
-	var device_name string
-	var device_type string
-
 	log.Printf("authenticating: %s", domain)
-	validation__, device_name, device_type, error_cause = srv.Perimeter_APIs[domain].Validate_Client_Identity(cert, "", true)
 
-	if validation__ == nil {
-		log.Printf("Access denied to mTLS ID: {SN: %s, Agent: \"%s\"} on account of: %s\n", cert.SerialNumber.String(), cert.Subject.CommonName, error_cause)
+	service := srv.Services.Get(domain)
+	if service == nil {
+		log.Printf("Access denied to mTLS ID: {SN: %s, Agent: \"%s\"}: no identity for %s\n", cert.SerialNumber.String(), cert.Subject.CommonName, domain)
+		return false
+	}
 
-		if error_cause != "" {
-			log.Printf("Error validating certificates! Working from cache: %s\n", error_cause)
-		}
+	device_name, device_type := agent_names(cert)
 
+	profile, err := service.Validate(context.Background(), cert)
+	if err != nil {
+		log.Printf("Access denied to mTLS ID: {SN: %s, Agent: \"%s\"} on account of: %v\n", cert.SerialNumber.String(), device_name, err)
+		return false
+	}
+	if !profile.Outcome.Is_ok() {
+		log.Printf("Access denied to mTLS ID: {SN: %s, Agent: \"%s\"} on account of: %s\n", cert.SerialNumber.String(), device_name, profile.Outcome)
 		return false
 	}
 
 	var roles = ""
 	var allowed = false
 
-	for _, role := range validation__.Cache.ServiceRoles {
+	for _, role := range profile.Service_roles {
 
 		if len(roles) > 0 {
 			roles = roles + ", "
@@ -122,10 +147,10 @@ func (srv *Manager_Service) authenticate_client(domain string, cert *x509.Certif
 	}
 
 	if allowed {
-		log.Printf("Access Granted: {domain: \"%s\", mTLS ID: %s, Agent: \"%s/%s\", Org-ID: \"%s\", Roles: [%s]}\n", domain, validation__.Serial_No, device_name, device_type, validation__.Cache.OrgID, roles)
+		log.Printf("Access Granted: {domain: \"%s\", mTLS ID: %s, Agent: \"%s/%s\", Org-ID: \"%s\", Roles: [%s]}\n", domain, cert.SerialNumber.String(), device_name, device_type, profile.Organizational_reference, roles)
 		return true
 	} else {
-		log.Printf("Access Denied: {domain: \"%s\", mTLS ID: %s, Agent: \"%s/%s\", Org-ID: \"%s\", Roles: [%s]}\n", domain, validation__.Serial_No, device_name, device_type, validation__.Cache.OrgID, roles)
+		log.Printf("Access Denied: {domain: \"%s\", mTLS ID: %s, Agent: \"%s/%s\", Org-ID: \"%s\", Roles: [%s]}\n", domain, cert.SerialNumber.String(), device_name, device_type, profile.Organizational_reference, roles)
 		return false
 	}
 }
@@ -135,6 +160,9 @@ func (srv *Manager_Service) Reload_Certificate(domain string) {
 }
 
 func (srv *Manager_Service) get_gateway_certificate(domain string, no_cache bool) *tls.Certificate {
+	srv.certificates_mu.Lock()
+	defer srv.certificates_mu.Unlock()
+
 	if srv.certificates == nil {
 		srv.certificates = make(map[string]*tls.Certificate)
 	}
@@ -152,6 +180,7 @@ func (srv *Manager_Service) get_gateway_certificate(domain string, no_cache bool
 
 	if err != nil {
 		log.Printf("Failed to load server certificate and key: %v", err)
+		return cert // keep serving the previous one, if any
 	}
 
 	srv.certificates[domain] = &loaded_cert
@@ -256,32 +285,6 @@ func render_page(w http.ResponseWriter, tmpl string, data interface{}) {
 	}
 }
 
-func (srv *Manager_Service) Register_Service(domain string) {
-	srv.Configure_Perimeter_API(domain)
-
-	srv.mu.Lock()
-	defer srv.mu.Unlock()
-
-	Manager_Service__.configuration_files = nil
-}
-
-func (srv *Manager_Service) Configure_Perimeter_API(domain string) {
-	id_dir := global.Config__.DataDirectory + "/identity/" + domain
-
-	api := mtlsid.Perimeter_API{
-		Self_Authority: &mtlsid.Self_Authority_API{
-			Verbose:      global.Config__.Verbose,
-			Service:      global.Config__.IdentityBroker,
-			Identity_Dir: id_dir,
-			Device_Name:  global.Config__.DeviceName,
-		},
-	}
-
-	srv.Perimeter_APIs[api.Domain()] = &api
-
-	log.Printf("Registering Perimeter API for %s", api.Domain())
-}
-
 func (srv *Manager_Service) Start() {
 
 	// prevent running multiple times
@@ -320,9 +323,9 @@ func (srv *Manager_Service) Start() {
 	}
 
 	global.Stats__.LaunchTime = time.Now()
-	mtlsid.Stats__.TotalLatency = 0
-	mtlsid.Stats__.ValidationLatency = 0
-	mtlsid.Stats__.ValidationCount = 0
+	for _, service := range srv.Services.All() {
+		service.Reset_stats()
+	}
 
 	log.Printf("Starting mTLS Gateway Manager service on port (https://%s:%v) with Identity Plus mTLS-based client authentication...\n", "0.0.0.0", global.Config__.AdminOperatingPort)
 	err := srv.server.ListenAndServeTLS("", "") // Empty strings to use certificates from TLSConfig
@@ -346,7 +349,7 @@ func (srv *Manager_Service) handle_manage_perimeters(w http.ResponseWriter, r *h
 	if len(ips) > 0 {
 		host_ip = ips[0].String()
 	}
-	var new_perimeter_api *mtlsid.Perimeter_API
+	var new_service *identity.Service
 
 	if r.Method == http.MethodPost {
 		err := r.ParseForm()
@@ -357,11 +360,12 @@ func (srv *Manager_Service) handle_manage_perimeters(w http.ResponseWriter, r *h
 		handle_actions(r.FormValue("action"), r)
 
 		if r.FormValue("token") != "" {
-			new_perimeter_api, error_msg = Enroll(r.FormValue("token"))
+			new_service, error_msg = Enroll(r.Context(), r.FormValue("token"))
 
-			if new_perimeter_api != nil {
-				new_domain = new_perimeter_api.Domain()
-				srv.Register_Service(new_domain)
+			if new_service != nil {
+				new_domain = new_service.Domain
+				srv.Register_Service(new_service)
+				srv.Get_Service_Config(new_domain) // writes the default configuration of the new domain
 			}
 		} else if r.FormValue("action") == "remove-perimeter" {
 			domain := r.FormValue("domain")
@@ -408,12 +412,7 @@ func handle_actions(action string, r *http.Request) string {
 			global.Config__.Theme = "dark"
 		}
 
-		ttl, _ := strconv.Atoi(r.FormValue("mtls_id_ttl"))
-		if ttl <= 0 {
-			ttl = 5
-		}
-
-		error := global.Config__.Save("/etc/mtls-gateway/config.yaml")
+		error := global.Config__.Save(global.Config_File)
 		if error != nil {
 			return error.Error()
 		}
@@ -447,24 +446,23 @@ func (srv *Manager_Service) handle_admin(w http.ResponseWriter, r *http.Request)
 				ttl = 5
 			}
 
-			new_cfg := global.Config{
-				ApplicationPort:            atoi(r.FormValue("application_port"), global.Config__.ApplicationPort),
-				ApplicationOperatingPort:   atoi(r.FormValue("application_operating_port"), global.Config__.ApplicationOperatingPort),
-				AdminPort:                  atoi(r.FormValue("admin_port"), global.Config__.AdminPort),
-				AdminOperatingPort:         atoi(r.FormValue("admin_operating_port"), global.Config__.AdminOperatingPort),
-				LocalAuthenticatorEndpoint: r.FormValue("local_authenticator_endpoint"),
-				AuthenticatorOperatingPort: atoi(r.FormValue("authenticator_operating_port"), global.Config__.AuthenticatorOperatingPort),
-				MtlsIdTtl:                  ttl,
-				Verbose:                    global.Config__.Verbose,
-				DataDirectory:              global.Config__.DataDirectory,
-				DeviceName:                 global.Config__.DeviceName,
-				RolesAllowed:               global.Config__.RolesAllowed,
-				IdentityBroker:             global.Config__.IdentityBroker,
-			}
+			// a copy of the current configuration, so the settings this form does not show
+			// (theme, log retention...) are kept
+			new_cfg := *global.Config__
+			new_cfg.ApplicationPort = atoi(r.FormValue("application_port"), global.Config__.ApplicationPort)
+			new_cfg.ApplicationOperatingPort = atoi(r.FormValue("application_operating_port"), global.Config__.ApplicationOperatingPort)
+			new_cfg.AdminPort = atoi(r.FormValue("admin_port"), global.Config__.AdminPort)
+			new_cfg.AdminOperatingPort = atoi(r.FormValue("admin_operating_port"), global.Config__.AdminOperatingPort)
+			new_cfg.LocalAuthenticatorEndpoint = r.FormValue("local_authenticator_endpoint")
+			new_cfg.AuthenticatorOperatingPort = atoi(r.FormValue("authenticator_operating_port"), global.Config__.AuthenticatorOperatingPort)
+			new_cfg.MtlsIdTtl = ttl
+			new_cfg.Resolvers = strings.FieldsFunc(r.FormValue("resolvers"), func(c rune) bool {
+				return c == ',' || c == ' ' || c == '\t' || c == '\n' || c == '\r'
+			})
 
 			global.Config__ = &new_cfg
 
-			error := global.Config__.Save("/etc/mtls-gateway/config.yaml")
+			error := global.Config__.Save(global.Config_File)
 			if error != nil {
 				error_msg = error.Error()
 			}
@@ -485,6 +483,8 @@ func (srv *Manager_Service) handle_admin(w http.ResponseWriter, r *http.Request)
 		"CurrentPage":  "Admin",
 		"Domain":       op_domain,
 		"Title":        "gateway admin - all services",
+		"Version":      global.Version,
+		"Library":      selfauthority.Version + ", Identity Plus REST API " + selfauthority.Api_version,
 		"SRV_Port":     global.Config__.AdminPort,
 		"Port":         global.Config__.ApplicationPort,
 		"Error":        error_msg,
@@ -541,7 +541,7 @@ func (srv *Manager_Service) handle_logs(w http.ResponseWriter, r *http.Request) 
 			global.Config__.Verbose = r.FormValue("verbose") == "on"
 			global.Config__.Log_Retention = atoi(r.FormValue("log-retention"), global.Config__.Log_Retention)
 
-			error := global.Config__.Save("/etc/mtls-gateway/config.yaml")
+			error := global.Config__.Save(global.Config_File)
 			if error != nil {
 				error_msg = error.Error()
 			}
@@ -624,11 +624,19 @@ func (srv *Manager_Service) handle_overview(w http.ResponseWriter, r *http.Reque
 	}
 	config := srv.Get_Service_Config(domain)
 
-	var validation__ *mtlsid.Client_Validation_Ticket
-	var device_name, client_serial, device_type, srv_agent_name, renewal_due, expires, page_error string
+	var profile *selfauthority.Identity_Profile
+	var client_serial, srv_agent_name, renewal_due, expires, page_error string
 	var age, gw_age int
 
+	service := srv.Services.Get(domain)
+	if service == nil {
+		http.Error(w, "No identity for "+domain, http.StatusNotFound)
+		return
+	}
+
 	cert := r.TLS.PeerCertificates[0]
+	device_name, device_type := agent_names(cert)
+	validated := false
 
 	if r.Method == http.MethodPost {
 		err := r.ParseForm()
@@ -640,38 +648,44 @@ func (srv *Manager_Service) handle_overview(w http.ResponseWriter, r *http.Reque
 		handle_actions(r.FormValue("action"), r)
 
 		if r.FormValue("action") == "Check Latency" {
-			validation__, device_name, device_type, _ = srv.Perimeter_APIs[domain].Validate_Client_Identity(cert, "", false)
+			var err error
+			if profile, err = service.Check_latency(r.Context(), cert); err != nil {
+				page_error = err.Error()
+			}
+			validated = true
 
 		} else if r.FormValue("action") == "Clear Cache" {
-			srv.Perimeter_APIs[domain].Purge_Cache()
-			validation__, device_name, device_type, _ = srv.Perimeter_APIs[domain].Validate_Client_Identity(cert, "", true)
+			if err := service.Clear_cache(r.Context()); err != nil {
+				page_error = err.Error()
+			}
 
 		} else if r.FormValue("action") == "rotate-client" {
-			result := srv.Perimeter_APIs[domain].Self_Authority.Renew(false)
-			if result != "renewed" {
-				page_error = result
+			if _, err := service.Agent.Renew(r.Context()); err != nil {
+				page_error = err.Error()
 			}
 
 		} else if r.FormValue("action") == "rotate-service" {
-			result := srv.Perimeter_APIs[domain].Self_Authority.Issue_service_identity(true)
-			if result != "renewed" {
-				page_error = result
+			// the rotation listener reloads the certificate and openresty
+			if _, err := service.Perimeter.Renew_service_identity(r.Context()); err != nil {
+				page_error = err.Error()
 			}
 			srv.get_gateway_certificate(domain, true)
-			srv.Start_Openresty()
 
 		} else {
 			log.Printf("unknown action: %s", r.FormValue("action"))
 		}
 	}
 
-	if validation__ == nil {
-		validation__, device_name, device_type, _ = srv.Perimeter_APIs[domain].Validate_Client_Identity(cert, "", true)
+	if !validated {
+		var err error
+		if profile, err = service.Validate(r.Context(), cert); err != nil && page_error == "" {
+			page_error = "Unable to validate your certificate: " + err.Error()
+		}
 	}
+	profile = shown(profile)
 
-	client_certificate, no_cc_err := srv.Perimeter_APIs[domain].Self_Authority.Client_Certificate()
+	x509_cert, no_cc_err := service.Agent_certificate()
 	if no_cc_err == nil {
-		x509_cert, _ := x509.ParseCertificate(client_certificate.Certificate[0])
 		client_serial = x509_cert.SerialNumber.String()
 		srv_agent_name = x509_cert.Subject.CommonName
 		expires = x509_cert.NotAfter.Format("2006-01-02 15:04:05 MST")
@@ -683,7 +697,11 @@ func (srv *Manager_Service) handle_overview(w http.ResponseWriter, r *http.Reque
 	}
 
 	gw_certificate := srv.get_gateway_certificate(domain, false)
-	x509_cert, _ := x509.ParseCertificate(gw_certificate.Certificate[0])
+	if gw_certificate == nil || len(gw_certificate.Certificate) == 0 {
+		http.Error(w, "No server certificate for "+domain, http.StatusInternalServerError)
+		return
+	}
+	x509_cert, _ = x509.ParseCertificate(gw_certificate.Certificate[0])
 	gw_agent_name := x509_cert.Subject.CommonName
 	gw_expires := x509_cert.NotAfter.Format("2006-01-02 15:04:05 MST")
 	gw_serial := x509_cert.SerialNumber.String()
@@ -696,21 +714,21 @@ func (srv *Manager_Service) handle_overview(w http.ResponseWriter, r *http.Reque
 		"SRV_Port":        global.Config__.AdminPort,
 		"Port":            global.Config__.ApplicationPort,
 		"DynamicPages":    service_fonfigs,
-		"CacheSize":       srv.Perimeter_APIs[domain].Cache_Size(),
-		"Domain":          srv.Perimeter_APIs[domain].Domain(),
+		"CacheReset":      since(service.Last_reset()),
+		"Domain":          domain,
 		"Title":           domain,
-		"Latency":         mtlsid.Stats__.ValidationLatency,
-		"AvgLatency":      mtlsid.Stats__.TotalLatency / mtlsid.Stats__.ValidationCount,
-		"ValidationCount": mtlsid.Stats__.ValidationCount,
+		"Latency":         service.Stats().Last.Milliseconds(),
+		"AvgLatency":      service.Stats().Average.Milliseconds(),
+		"ValidationCount": service.Stats().Count,
 		"UpTime":          utils.FormatDuration(global.Stats__.LaunchTime, time.Now()),
-		"MtlsID":          validation__.Serial_No,
+		"MtlsID":          cert.SerialNumber.String(),
 		"AgentName":       device_name,
 		"Service":         config.Service,
 		"AgentType":       device_type,
-		"OrgID":           validation__.Cache.OrgID,
-		"OrgName":         validation__.Cache.OrgName,
-		"OrgEmail":        validation__.Cache.OrgEmail,
-		"OrgRoles":        validation__.Cache.ServiceRoles,
+		"OrgID":           org_reference(profile),
+		"OrgName":         profile.Organizational_name,
+		"OrgEmail":        profile.Organizational_email,
+		"OrgRoles":        profile.Service_roles,
 		"Updated":         srv.Updated,
 
 		"Age":              age,
@@ -845,7 +863,7 @@ func (srv *Manager_Service) handle_perimeter(w http.ResponseWriter, r *http.Requ
 		"SRV_Port":         global.Config__.AdminPort,
 		"DynamicPages":     service_fonfigs,
 		"Service":          config.Service,
-		"Domain":           srv.Perimeter_APIs[domain].Domain(),
+		"Domain":           domain,
 		"Title":            domain,
 		"ServerSerial":     sv_serial,
 		"ServerCN":         sv_agent_name,
@@ -903,7 +921,7 @@ func (srv *Manager_Service) handle_tcp_config(w http.ResponseWriter, r *http.Req
 		"SRV_Port":     global.Config__.AdminPort,
 		"DynamicPages": service_fonfigs,
 		"Service":      config.Service,
-		"Domain":       srv.Perimeter_APIs[domain].Domain(),
+		"Domain":       domain,
 		"Title":        domain,
 		"PageError":    page_error,
 	})
@@ -918,7 +936,16 @@ func (srv *Manager_Service) handle_access_control(w http.ResponseWriter, r *http
 	config := srv.Get_Service_Config(domain)
 
 	cert := r.TLS.PeerCertificates[0]
-	var validation__, _, _, validation_error = srv.Perimeter_APIs[domain].Validate_Client_Identity(cert, "", true)
+	var profile *selfauthority.Identity_Profile
+	validation_error := ""
+	if service := srv.Services.Get(domain); service == nil {
+		validation_error = "no identity for " + domain
+	} else if validated, err := service.Validate(r.Context(), cert); err != nil {
+		validation_error = err.Error()
+	} else {
+		profile = validated
+	}
+	profile = shown(profile)
 
 	if config.Service.HTTP.OIDC.Clients == nil {
 		config.Service.HTTP.OIDC.Clients = []integrations.OIDC_Client{integrations.OIDC_Client{
@@ -1068,7 +1095,7 @@ func (srv *Manager_Service) handle_access_control(w http.ResponseWriter, r *http
 	}
 
 	if validation_error != "" {
-		page_error = "Error validating certificates, working from cache! Reason: " + validation_error
+		page_error = "Unable to validate your certificate: " + validation_error
 	}
 
 	render_page(w, "my-service-access-ctl", map[string]interface{}{
@@ -1078,14 +1105,14 @@ func (srv *Manager_Service) handle_access_control(w http.ResponseWriter, r *http
 		"Local_Endpoint": global.Config__.LocalAuthenticatorEndpoint,
 		"DynamicPages":   service_fonfigs,
 		"Service":        config.Service,
-		"Domain":         srv.Perimeter_APIs[domain].Domain(),
+		"Domain":         domain,
 		"Title":          domain,
 		"App_Port":       global.Config__.ApplicationPort,
 		"PageError":      page_error,
-		"OrgID":          validation__.Cache.OrgID,
-		"OrgName":        validation__.Cache.OrgName,
-		"OrgEmail":       validation__.Cache.OrgEmail,
-		"OrgRoles":       validation__.Cache.Get_Roles(config.Service.HTTP),
+		"OrgID":          org_reference(profile),
+		"OrgName":        profile.Organizational_name,
+		"OrgEmail":       profile.Organizational_email,
+		"OrgRoles":       profile_roles(profile, config.Service.HTTP),
 	})
 }
 
@@ -1284,7 +1311,7 @@ func (srv *Manager_Service) handle_http_config(w http.ResponseWriter, r *http.Re
 		"Local_Endpoint": global.Config__.LocalAuthenticatorEndpoint,
 		"DynamicPages":   service_fonfigs,
 		"Service":        config.Service,
-		"Domain":         srv.Perimeter_APIs[domain].Domain(),
+		"Domain":         domain,
 		"Title":          domain,
 		"App_Port":       global.Config__.ApplicationPort,
 		"PageError":      page_error,
@@ -1321,7 +1348,9 @@ func (srv *Manager_Service) update_service_config(domain string, config integrat
 		cleanup_file = "/conf/stream/" + domain + ".conf"
 	}
 
+	srv.mu.Lock()
 	srv.managed_services[domain] = &config
+	srv.mu.Unlock()
 	utils.WriteToFile(global.Config__.DataDirectory+"/services/work"+destination_file, []byte(lb_cfg))
 	test_result := nginx_template.Openresty_Test_Config(global.Config__.DataDirectory + "/services/work/nginx.conf")
 
@@ -1348,6 +1377,9 @@ func (srv *Manager_Service) update_service_config(domain string, config integrat
 }
 
 func (srv *Manager_Service) Start_Openresty() int {
+	srv.openresty_mu.Lock()
+	defer srv.openresty_mu.Unlock()
+
 	if srv.openresty != nil {
 		log.Printf("Openresty already running. Sending reload signal ...\n")
 		if err := srv.openresty.Process.Signal(syscall.SIGHUP); err != nil {
@@ -1392,16 +1424,25 @@ func (srv *Manager_Service) Start_Openresty() int {
 	go io.Copy(utils.Log_Writer, stdout) // Redirect stdout to console
 	go io.Copy(utils.Log_Writer, stderr) // Redirect stderr to console
 
+	started := srv.openresty
 	go func() {
-		err := srv.openresty.Wait()
+		err := started.Wait()
 		log.Println("Openresty exited:", err)
-		srv.openresty = nil
+
+		srv.openresty_mu.Lock()
+		if srv.openresty == started {
+			srv.openresty = nil
+		}
+		srv.openresty_mu.Unlock()
 	}()
 
 	return srv.openresty.SysProcAttr.Pgid
 }
 
 func (srv *Manager_Service) Kill_Openresty() {
+	srv.openresty_mu.Lock()
+	defer srv.openresty_mu.Unlock()
+
 	if srv.openresty != nil {
 		syscall.Kill(-srv.openresty.SysProcAttr.Pgid, syscall.SIGTERM)
 	}

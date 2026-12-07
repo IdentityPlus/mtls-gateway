@@ -1,12 +1,22 @@
+/*
+ * Copyright (c) 2024-2026 Identity Plus, Inc.
+ * SPDX-License-Identifier: BSD-3-Clause-Clear
+ *
+ * Part of the Identity Plus mTLS Gateway. Use of this source code is governed by the Clear BSD
+ * License, found in the LICENSE file at the root of this repository.
+ * The license grants no patent rights.
+ */
+
 package integrations
 
 import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 
 	"gopkg.in/yaml.v2"
-	"identity.plus/mtls-gw/global"
+	"identity.plus/mtls-gw/files"
 	// "strings"
 	// "mtls-gw/global"
 )
@@ -124,8 +134,8 @@ func Write_Service_Config(serviceFile string, config ServiceConfig) error {
 	// log.Println("------ writing ------\n" + string(yamlData) + "\n------------------")
 
 	// Write the YAML data to the specified file
-	os.Mkdir(global.Config__.DataDirectory+"/services/", os.FileMode(os.O_RDWR))
-	err = os.WriteFile(serviceFile, yamlData, 0644)
+	os.MkdirAll(filepath.Dir(serviceFile), 0o755)
+	err = files.Write_Atomically(serviceFile, yamlData, 0o644)
 	if err != nil {
 		log.Printf("unable to write to service config file: %v", err)
 		return fmt.Errorf("unable to write to service config file: %w", err)

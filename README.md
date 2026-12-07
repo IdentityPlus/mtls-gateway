@@ -270,3 +270,9 @@ The TCP configuration is very basic indeed, due to the fact that the protocol it
 
 In its simplicity, this feature is very powerful, as it enables security for any TCP/IP based upstream application, not just HTTP, including databses, messaging queues, you name it, regardless if it supports mTLS, TLS or none at all. If the client supports using an X.509 Client Certificate file the Gateway can handle the authentication and offloading of the TLS. If the client is also incapable of mTLS this can also be solved by wrapping the call in an mTLS envelope, using Identity Pluys mTLS Persona.
 
+## License
+
+Copyright (c) 2024-2026 Identity Plus, Inc. Released under the [Clear BSD License](LICENSE)
+(`BSD-3-Clause-Clear`): you may use, modify and redistribute the mTLS Gateway, in source or binary
+form, under the conditions in the [LICENSE](LICENSE) file. The license grants no patent rights.
+Versions before 3.0.0 were released under the GNU Affero General Public License v3.

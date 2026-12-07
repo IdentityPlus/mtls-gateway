@@ -1,6 +1,16 @@
+/*
+ * Copyright (c) 2024-2026 Identity Plus, Inc.
+ * SPDX-License-Identifier: BSD-3-Clause-Clear
+ *
+ * Part of the Identity Plus mTLS Gateway. Use of this source code is governed by the Clear BSD
+ * License, found in the LICENSE file at the root of this repository.
+ * The license grants no patent rights.
+ */
+
 package handlers
 
 import (
+	"context"
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
@@ -8,12 +18,11 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 
 	"identity.plus/mtls-gw/global"
-	"identity.plus/mtls-gw/mtlsid"
+	"identity.plus/mtls-gw/identity"
 	"identity.plus/mtls-gw/utils"
 )
 
@@ -23,73 +32,15 @@ type Initialization_Service struct {
 
 var Initialization_Service__ = Initialization_Service{running: false}
 
-func Enroll(token string) (*mtlsid.Perimeter_API, string) {
-
-	var cli = mtlsid.Self_Authority_API{
-		Verbose:      true,
-		Service:      global.Config__.IdentityBroker,
-		Identity_Dir: global.Config__.DataDirectory + "/identity/_",
-		Device_Name:  global.Config__.DeviceName,
-	}
-
-	ans := cli.Enroll_unified(token)
-
-	if strings.HasPrefix(ans, "Failed ") {
-		return nil, ans
-	}
-
-	ans = cli.Issue_service_identity(true)
-
-	if strings.HasPrefix(ans, "Failed ") {
-		return nil, ans
-	}
-
-	ans = cli.Get_trust_chain()
-
-	if strings.HasPrefix(ans, "Failed ") {
-		return nil, ans
-	}
-
-	files, err := os.ReadDir(global.Config__.DataDirectory + "/identity/_/service-id")
+// Enroll enrolls a new protected domain with an autoprovisioning token (see identity.Enroll).
+// It returns the domain's identity, or the reason it failed.
+func Enroll(ctx context.Context, token string) (*identity.Service, string) {
+	service, err := identity.Enroll(ctx, global.Config__.DataDirectory, global.Config__.DeviceName, global.Config__.IdentityBroker, token, Risk_window())
 	if err != nil {
-		return nil, fmt.Sprintf("error enrolling. identity not issued: %v", err)
+		log.Printf("Enrollment failed: %v", err)
+		return nil, "Initialization failed: " + err.Error()
 	}
-
-	var domain = ""
-
-	// find the service certificate key file
-	for _, file := range files {
-		// Get the filename
-		filename := file.Name()
-
-		// Check if the file ends with ".yam
-		if strings.HasSuffix(filename, ".key") {
-			domain = strings.TrimSuffix(filename, ".key")
-		}
-	}
-
-	// move identity in its own directory
-	if domain != "" {
-		sourceDir := filepath.Join(global.Config__.DataDirectory, "identity", "_")
-		destDir := filepath.Join(global.Config__.DataDirectory, "identity", domain)
-
-		_ = os.RemoveAll(destDir)
-
-		if err := os.Rename(sourceDir, destDir); err != nil {
-			return nil, fmt.Sprintf("failed to move file: %v", err)
-		}
-
-		// recreate the temp working _ directory
-		os.MkdirAll(sourceDir, 0755)
-
-		// make sure the api's identity dir is moved too
-		cli.Identity_Dir = destDir
-		return &mtlsid.Perimeter_API{
-			Self_Authority: &cli,
-		}, ""
-	}
-
-	return nil, "Initialization failed for unknown reason. Please contact us for potential fixes."
+	return service, ""
 }
 
 func (srv *Initialization_Service) render_page(w http.ResponseWriter, tmpl string, data interface{}) {
@@ -134,16 +85,12 @@ func (srv *Initialization_Service) handle_init_service(w http.ResponseWriter, r 
 		return
 	}
 
-	var perimeter_api *mtlsid.Perimeter_API
 	var error_msg = ""
 	var domain = ""
 	var header = "not initialized"
 
-	if len(Manager_Service__.Perimeter_APIs) > 0 {
-		for k := range Manager_Service__.Perimeter_APIs {
-			domain = Manager_Service__.Perimeter_APIs[k].Domain()
-			break
-		}
+	if services := Manager_Service__.Services.All(); len(services) > 0 {
+		domain = services[0].Domain
 		header = domain
 	} else {
 		if r.Method == http.MethodPost {
@@ -153,12 +100,13 @@ func (srv *Initialization_Service) handle_init_service(w http.ResponseWriter, r 
 			}
 
 			if r.FormValue("token") != "" {
-				perimeter_api, error_msg = Enroll(r.FormValue("token"))
+				var service *identity.Service
+				service, error_msg = Enroll(r.Context(), r.FormValue("token"))
 
-				if perimeter_api != nil {
-					domain = perimeter_api.Domain()
+				if service != nil {
+					domain = service.Domain
 					Manager_Service__.Get_Service_Config(domain)
-					Manager_Service__.Register_Service(domain)
+					Manager_Service__.Register_Service(service)
 					go Manager_Service__.Start()
 				}
 

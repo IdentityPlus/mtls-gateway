@@ -1,3 +1,10 @@
+-- Copyright (c) 2024-2026 Identity Plus, Inc.
+-- SPDX-License-Identifier: BSD-3-Clause-Clear
+--
+-- Part of the Identity Plus mTLS Gateway. Use of this source code is governed by the Clear BSD
+-- License, found in the LICENSE file at the root of this repository.
+-- The license grants no patent rights.
+
 local http = require("resty.http")
 local cjson = require("cjson")
 local httpc = nil
@@ -6,6 +13,23 @@ local key = nil
 local ssl = require "ngx.ssl"
 
 local _M = {}
+
+    -- validations come from the gateway's validation endpoint, in the Identity Plus v2 format:
+    -- {"outcome": "OK_0001_...", "service_roles": [...], "organizational_reference": ..., ...}
+    -- outcome prefixes: OK_ the certificate is valid, PB_ it has a problem, ER_ validation failed
+
+    -- whether a validation says the certificate is valid
+    function _M.is_ok(validation)
+        return validation ~= nil and type(validation["outcome"]) == "string" and string.sub(validation["outcome"], 1, 3) == "OK_"
+    end
+
+    -- the roles of the client in this service, or an empty table
+    function _M.roles(validation)
+        if validation == nil or type(validation["service_roles"]) ~= "table" then
+            return {}
+        end
+        return validation["service_roles"]
+    end
 
     function _M.http_fail(validation, host)
         _M.tcp_fail(validation, host)
@@ -21,9 +45,8 @@ local _M = {}
         	ngx.say(" - Client certificate expired,")
         	ngx.say(" - Client certificate authority not trusted,")
 
-		elseif string.find(validation["outcome"], "OK 0001", 0, true) then
-        	local srv_roles = "[]";
-            if validation["service-roles"] ~= nil then srv_roles = table.concat(validation["service-roles"], ",") end 
+		elseif _M.is_ok(validation) then
+        	local srv_roles = table.concat(_M.roles(validation), ",")
                 ngx.say(" - mTLS ID detected: 0x"..ngx.var.ssl_client_serial)
                 ngx.say(" - mTLS ID subject: "..ngx.var.ssl_client_s_dn)
                 ngx.say(" - Roles with this service: "..srv_roles)
@@ -39,9 +62,8 @@ local _M = {}
         if validation == nil or validation["outcome"] == nil then
             ngx.log(0, 'Access Denied: {"mtls-id": "n/a", "status": "missing"}')
 
-        elseif string.find(validation["outcome"], "OK 0001", 0, true) then
-        	local srv_roles = "[]";
-			if validation["service-roles"] ~= nil then srv_roles = table.concat(validation["service-roles"], ",") end 
+        elseif _M.is_ok(validation) then
+        	local srv_roles = table.concat(_M.roles(validation), ",")
 
             ngx.log(0, string.format('Access Denied: {"mtls-id": "0x%s", "status": "valid", "roles": "%s"}', ngx.var.ssl_client_serial, srv_roles))
         else
@@ -76,8 +98,8 @@ local _M = {}
 
         if agent_h == nil or agent_h == "" then agent_h = 'X-mTLS-Agent' end
         if org_id_h == nil or org_id_h == "" then org_id_h = 'X-mTLS-Org-ID' end
-        if org_name_h == nil or org_name_h == "" then org_id_h = 'X-mTLS-Org-Name' end
-        if org_email_h == nil or org_email_h == "" then org_id_h = 'X-mTLS-Org-Email' end
+        if org_name_h == nil or org_name_h == "" then org_name_h = 'X-mTLS-Org-Name' end
+        if org_email_h == nil or org_email_h == "" then org_email_h = 'X-mTLS-Org-Email' end
         if roles_h == nil or roles_h == "" then roles_h = 'X-mTLS-Roles' end
         if local_id_h == nil or local_id_h == "" then local_id_h = 'X-mTLS-Local-ID' end
 
@@ -85,12 +107,12 @@ local _M = {}
         		return
 		end 
 
-        if validation["local-id"] ~= nil then ngx.req.set_header(agent_h, validation["local-id"]) end
-        if validation["organizational-reference"] ~= nil then ngx.req.set_header(org_id_h, validation["organizational-reference"]) end 
-        if validation["organizational-name"] ~= nil then ngx.req.set_header(org_name_h, validation["organizational-name"]) end 
-        if validation["organizational-email"] ~= nil then ngx.req.set_header(org_email_h, validation["organizational-email"]) end 
-        if validation["service-roles"] ~= nil then ngx.req.set_header(roles_h, table.concat(validation["service-roles"], ",")) end 
-        
+        if validation["local_user_id"] ~= nil then ngx.req.set_header(local_id_h, validation["local_user_id"]) end
+        if validation["organizational_reference"] ~= nil then ngx.req.set_header(org_id_h, validation["organizational_reference"]) end
+        if validation["organizational_name"] ~= nil then ngx.req.set_header(org_name_h, validation["organizational_name"]) end
+        if validation["organizational_email"] ~= nil then ngx.req.set_header(org_email_h, validation["organizational_email"]) end
+        if validation["service_roles"] ~= nil then ngx.req.set_header(roles_h, table.concat(_M.roles(validation), ",")) end
+
         ngx.req.set_header(agent_h, ngx.var.ssl_client_s_dn)
         
     end
@@ -114,7 +136,7 @@ local _M = {}
 
     -- chek if an mTLS ID owner has any of a given list of roles
     function _M.valid_mtlsid(validation) 
-        if validation == nil or validation["outcome"] == nil or not string.find(validation["outcome"], "OK 0001", 0, true) then
+        if not _M.is_ok(validation) then
             return false
         else
             local serial = ngx.var.ssl_client_serial
@@ -130,10 +152,10 @@ local _M = {}
             return false
 	    end 
 		
-        if validation["outcome"] and string.find(validation["outcome"], "OK 0001", 0, true) then
-            if validation ~= nil and validation["service-roles"] ~= nil then
+        if _M.is_ok(validation) then
+            do
                 for _, role in pairs(roles) do
-                    for _, assigned_role in pairs(validation["service-roles"]) do
+                    for _, assigned_role in pairs(_M.roles(validation)) do
                         if string.lower(assigned_role) == string.lower(role) then
                             local serial = ngx.var.ssl_client_serial
                             ngx.log(0, string.format('Access Granted: {"mtls-id": "0x%s", "status": "valid", "role": "%s"}', serial, assigned_role))
@@ -153,10 +175,10 @@ local _M = {}
             return false
 	    end 
 		
-        if validation["outcome"] and string.find(validation["outcome"], "OK 0001", 0, true) then
-            if validation ~= nil and #validation["service-roles"] > 0 then
+        if _M.is_ok(validation) then
+            if #_M.roles(validation) > 0 then
                 local serial = ngx.var.ssl_client_serial
-                ngx.log(0, string.format('Access Granted: {"mtls-id": "0x%s", "status": "valid", "role": "%d roles, unconstrained"}', serial, #validation["service-roles"]))
+                ngx.log(0, string.format('Access Granted: {"mtls-id": "0x%s", "status": "valid", "role": "%d roles, unconstrained"}', serial, #_M.roles(validation)))
                 return true
             end
         end        
@@ -172,30 +194,36 @@ local _M = {}
             return nil
         end
 
-        -- we cache the response for 15s so that request in the same http page load
+        -- we cache the response for 15s so that requests in the same http page load
         -- don't trigger cascading http local calls
         local cache = ngx.shared.http_validation_cache
         if cache == nil then
             cache =  ngx.shared.tcp_validation_cache
         end
 
-        local validation = cache:get(service..'/0x'..serial)
+        local key = service..'/0x'..serial
+        local result = cache:get(key)
+        local cached = result ~= nil
 
-        if validation == nil then
-            local result = _M.make_http_request(81, '/mtls-gw/validate/', 'GET', '', serial, service)
-
-            validation = cjson.decode(result)
-
-            -- if the response is a profile, we go one level down into the response
-            if validation["Identity-Profile"] then
-                validation = validation["Identity-Profile"];
-            else
-                validation = validation["Simple-Response"];
-            end
+        if not cached then
+            result = _M.make_http_request(81, '/mtls-gw/validate/', 'GET', '', serial, service)
         end
 
-        -- cache the validation directly so as to skip json processing too
-        cache:set(service..'/0x'..serial, result, 15)
+        if result == nil or result == "" then
+            ngx.log(0, "No answer from the validation service for 0x"..serial)
+            return nil
+        end
+
+        local ok, validation = pcall(cjson.decode, result)
+        if not ok or type(validation) ~= "table" then
+            ngx.log(0, "Unreadable answer from the validation service for 0x"..serial)
+            return nil
+        end
+
+        -- cache answers about the certificate (valid or not), never failed validations
+        if not cached and type(validation["outcome"]) == "string" and string.sub(validation["outcome"], 1, 3) ~= "ER_" then
+            cache:set(key, result, 15)
+        end
 
         return validation
     end
@@ -213,6 +241,7 @@ local _M = {}
         local ok, err = sock:connect("127.0.0.1", port)
         if not ok then
             ngx.log(0, "Failed to connect to Validation Service, make sure it is running on 127.0.0.1:"..port.." : ", err)
+            return nil
         end
 
         _M.send_http_request(sock, "127.0.0.1:"..port, path, method, body, serial, service)

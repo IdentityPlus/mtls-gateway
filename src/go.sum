@@ -1,3 +1,5 @@
+github.com/IdentityPlus/mtls-selfauthority-go/v3 v3.0.0-beta.1 h1:UQyCQGJmVMQjEZ7xzacUqP8HOD1KY6ReiuMEb60z8HQ=
+github.com/IdentityPlus/mtls-selfauthority-go/v3 v3.0.0-beta.1/go.mod h1:hXgcOZIH73QJ10hNu+LOeleOXEdnFkodSIpFk4r792A=
 github.com/golang-jwt/jwt/v5 v5.3.0 h1:pv4AsKCKKZuqlgs5sUmn4x8UlGa0kEVt/puTpKx9vvo=
 github.com/golang-jwt/jwt/v5 v5.3.0/go.mod h1:fxCRLWMO43lRc8nhHWY6LGqRcf+1gQWArsqaEUEa5bE=
 gopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405 h1:yhCVgyC4o1eVCa2tZl7eS0r+SDo693bJlVdllGtEeKM=

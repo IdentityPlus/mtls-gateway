@@ -1,3 +1,12 @@
+/*
+ * Copyright (c) 2024-2026 Identity Plus, Inc.
+ * SPDX-License-Identifier: BSD-3-Clause-Clear
+ *
+ * Part of the Identity Plus mTLS Gateway. Use of this source code is governed by the Clear BSD
+ * License, found in the LICENSE file at the root of this repository.
+ * The license grants no patent rights.
+ */
+
 package integrations
 
 import (
@@ -276,8 +285,9 @@ func (cfg Nginx_Builder) build_HTTP_locations() string {
 func Build_Nginx(environment string) string {
 	pwd, _ := os.Getwd()
 	return utils.Build_Template("./webapp/templates/nginx/nginx.conf", map[string]string{
-		"{{PWD}}":    pwd,
-		"{{ID-DIR}}": global.Config__.DataDirectory + environment,
+		"{{PWD}}":      pwd,
+		"{{ID-DIR}}":   global.Config__.DataDirectory + environment,
+		"{{RESOLVER}}": nginx_resolver(),
 	})
 }
 

@@ -10,9 +10,20 @@ RUN mkdir -p /var/mtls-gateway/
 RUN mkdir -p /etc/mtls-gateway/
 RUN mkdir /opt/identity.plus
 WORKDIR /opt/identity.plus
-RUN curl -L https://github.com/IdentityPlus/mtls-gateway/archive/refs/heads/main.zip > mtls-gateway.zip
-RUN unzip mtls-gateway.zip
-RUN mv mtls-gateway-main mtls-gateway
+
+# Everything above (openresty, packages, Lua modules) is cached between builds. Everything below
+# is redone when GATEWAY_BUILD changes: pass the current time to always fetch the gateway again,
+# without --no-cache (which would also download openresty and the packages again).
+#   docker build --build-arg GATEWAY_BUILD=$(date +%s) ...
+# GATEWAY_VERSION is the branch or tag to install: main (the default) or a release tag (v...).
+ARG GATEWAY_VERSION=main
+ARG GATEWAY_BUILD=0
+RUN echo "installing the mTLS Gateway ${GATEWAY_VERSION} (build ${GATEWAY_BUILD})" && \
+    rm -rf mtls-gateway mtls-gateway.zip && \
+    curl -fsSL "https://github.com/IdentityPlus/mtls-gateway/archive/${GATEWAY_VERSION}.zip" -o mtls-gateway.zip && \
+    unzip -q mtls-gateway.zip && \
+    mv mtls-gateway-* mtls-gateway && \
+    rm mtls-gateway.zip
 
 RUN echo "[supervisord]" >> /etc/supervisord.conf && \
     echo "nodaemon=true" >> /etc/supervisord.conf && \
@@ -28,7 +39,7 @@ RUN echo "[supervisord]" >> /etc/supervisord.conf && \
     echo "exitcodes=0, 2" >> /etc/supervisord.conf && \
     echo "stopsignal=TERM" >> /etc/supervisord.conf && \
     echo "stopwaitsecs=10" >> /etc/supervisord.conf && \
-    echo "command=/opt/identity.plus/mtls-gateway/bin/x86_64/ubuntu_24.04/mtls-gw" >> /etc/supervisord.conf
+    echo "command=/opt/identity.plus/mtls-gateway/bin/arm64/linux/mtls-gw" >> /etc/supervisord.conf
 
 CMD ["/usr/bin/supervisord"]
 
