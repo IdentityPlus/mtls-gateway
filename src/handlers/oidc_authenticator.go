@@ -1,3 +1,12 @@
+/*
+ * Copyright (c) 2024-2026 Identity Plus, Inc.
+ * SPDX-License-Identifier: BSD-3-Clause-Clear
+ *
+ * Part of the Identity Plus mTLS Gateway. Use of this source code is governed by the Clear BSD
+ * License, found in the LICENSE file at the root of this repository.
+ * The license grants no patent rights.
+ */
+
 package handlers
 
 import (
@@ -72,13 +81,24 @@ func (auth *OIDC_Authenticator) handle_oidc_authorization(w http.ResponseWriter,
 
 	target_service := u.Hostname()
 
-	api := Manager_Service__.Perimeter_APIs[target_service]
-
-	if api == nil {
-		log.Printf("Erro: no API for target service %s", target_service)
+	service := Manager_Service__.Services.Get(target_service)
+	if service == nil {
+		log.Printf("Error: no identity for target service %s", target_service)
+		http.Error(w, "unknown service", http.StatusBadRequest)
+		return
 	}
 
-	validation, _ := api.Validate_Client_Identity_SN(authReq.Mtls_ID, target_service, true)
+	profile, err := service.Validate_serial(r.Context(), authReq.Mtls_ID)
+	if err != nil {
+		log.Printf("Unable to validate %s for %s: %v", authReq.Mtls_ID, target_service, err)
+		http.Error(w, "unable to validate the client certificate", http.StatusServiceUnavailable)
+		return
+	}
+	if !profile.Outcome.Is_ok() {
+		log.Printf("Client certificate %s refused for %s: %s", authReq.Mtls_ID, target_service, profile.Outcome)
+		http.Error(w, "invalid client certificate", http.StatusForbidden)
+		return
+	}
 
 	// Generate tokens
 	resp, _ := oicd_mem_store.Issue_Claim(
@@ -86,10 +106,10 @@ func (auth *OIDC_Authenticator) handle_oidc_authorization(w http.ResponseWriter,
 		oidcClientID,
 		"http://"+global.Config__.LocalAuthenticatorEndpoint+"/mtls-gw/oidc/"+auth.domain,
 		*authReq,
-		validation.Cache.OrgID,
-		validation.Cache.OrgEmail,
-		validation.Cache.OrgName,
-		validation.Cache.Get_Roles(auth.service.HTTP),
+		org_reference(profile),
+		profile.Organizational_email,
+		profile.Organizational_name,
+		profile_roles(profile, auth.service.HTTP),
 	)
 
 	// json_resp, _ := json.Marshal(resp)

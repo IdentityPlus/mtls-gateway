@@ -1,3 +1,12 @@
+/*
+ * Copyright (c) 2024-2026 Identity Plus, Inc.
+ * SPDX-License-Identifier: BSD-3-Clause-Clear
+ *
+ * Part of the Identity Plus mTLS Gateway. Use of this source code is governed by the Clear BSD
+ * License, found in the LICENSE file at the root of this repository.
+ * The license grants no patent rights.
+ */
+
 package utils
 
 import (
@@ -8,6 +17,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"identity.plus/mtls-gw/files"
 )
 
 var privateRanges = []string{
@@ -159,33 +170,7 @@ func MoveFiles(sourceDir string, destDir string) {
 }
 
 func MoveFile(srcFile, destFile string) error {
-	// Open source file
-	src, err := os.Open(srcFile)
-	if err != nil {
-		return fmt.Errorf("failed to open source file: %w", err)
-	}
-	defer src.Close()
-
-	// Create destination file
-	dest, err := os.Create(destFile)
-	if err != nil {
-		return fmt.Errorf("failed to create destination file: %w", err)
-	}
-	defer dest.Close()
-
-	// Copy content from source to destination
-	_, err = io.Copy(dest, src)
-	if err != nil {
-		return fmt.Errorf("failed to copy file: %w", err)
-	}
-
-	// Remove source file
-	err = os.Remove(srcFile)
-	if err != nil {
-		return fmt.Errorf("failed to remove source file: %w", err)
-	}
-
-	return nil
+	return files.Move_File(srcFile, destFile)
 }
 
 func FileExists(path string) bool {
@@ -224,9 +209,8 @@ func WriteToFile(destination string, data []byte) error {
 		return fmt.Errorf("failed to create directories: %w", err)
 	}
 
-	// Write data to file
-	err := os.WriteFile(destination, data, 0644)
-	if err != nil {
+	// Write data to file, in one step: readers (openresty) never see a half-written file
+	if err := files.Write_Atomically(destination, data, 0o644); err != nil {
 		return fmt.Errorf("failed to write data to file: %w", err)
 	}
 

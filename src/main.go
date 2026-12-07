@@ -1,3 +1,12 @@
+/*
+ * Copyright (c) 2024-2026 Identity Plus, Inc.
+ * SPDX-License-Identifier: BSD-3-Clause-Clear
+ *
+ * Part of the Identity Plus mTLS Gateway. Use of this source code is governed by the Clear BSD
+ * License, found in the LICENSE file at the root of this repository.
+ * The license grants no patent rights.
+ */
+
 package main
 
 import (
@@ -7,6 +16,8 @@ import (
 	"strings"
 	"time"
 
+	selfauthority "github.com/IdentityPlus/mtls-selfauthority-go/v3"
+
 	"identity.plus/mtls-gw/global"
 	"identity.plus/mtls-gw/handlers"
 	"identity.plus/mtls-gw/utils"
@@ -15,18 +26,8 @@ import (
 func update_certificates() bool {
 	restart_openresty := false
 
-	// update Identity Plus Gateway mTLS ID (Client Certificate) and Service IDs (Server Certificates)
-	for key, perimeter_api := range handlers.Manager_Service__.Perimeter_APIs {
-		log.Printf("Updating agent certificate for %s: %s", key, perimeter_api.Self_Authority.Renew(true))
-
-		ans := perimeter_api.Self_Authority.Issue_service_identity(false)
-		log.Printf("Updating server certificate for %s: %s", key, ans)
-
-		if ans == "renewed" {
-			restart_openresty = true
-			handlers.Manager_Service__.Reload_Certificate(key)
-		}
-	}
+	// Identity Plus agent IDs (client certificates) and service IDs (server certificates) are
+	// rotated by each domain's own autorotation, which reloads openresty when a service ID changes.
 
 	// update Let's Encrypt Server Certificates
 	if true {
@@ -47,7 +48,7 @@ func update_certificates() bool {
 					}
 				}
 
-				result := utils.Issue_Lets_Encrypt_Cert(domain, config.Service.Authority == "letsenecrypt-staging", force, false)
+				result := utils.Issue_Lets_Encrypt_Cert(domain, config.Service.Authority == "letsencrypt-staging", force, false)
 
 				if result == "renewed" {
 					restart_openresty = true
@@ -101,8 +102,8 @@ func main() {
 	log.SetOutput(utils.Log_Writer)
 
 	log.Printf("-----------------------------------------------------------------\n")
-	log.Printf("Gateway starting...\n")
-	log.Printf("Configuration file: /etc/mtls-gateway/config.yaml")
+	log.Printf("Gateway %s starting (selfauthority library %s, Identity Plus REST API %s)...\n", global.Version, selfauthority.Version, selfauthority.Api_version)
+	log.Printf("Configuration file: %s", global.Config_File)
 	log.Printf("Working directory:%s\n", global.Config__.DataDirectory)
 	log.Printf("Logging directory:%s/logs\n", global.Config__.DataDirectory)
 	local_ip, _ := utils.Get_Local_Private_IP()
@@ -117,7 +118,7 @@ func main() {
 	identities := handlers.Manager_Service__.Get_Configurations()
 
 	for _, id_dir := range identities {
-		handlers.Manager_Service__.Configure_Perimeter_API(id_dir)
+		handlers.Manager_Service__.Open_Service(id_dir)
 		global.Intialized = true
 	}
 

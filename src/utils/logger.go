@@ -1,3 +1,12 @@
+/*
+ * Copyright (c) 2024-2026 Identity Plus, Inc.
+ * SPDX-License-Identifier: BSD-3-Clause-Clear
+ *
+ * Part of the Identity Plus mTLS Gateway. Use of this source code is governed by the Clear BSD
+ * License, found in the LICENSE file at the root of this repository.
+ * The license grants no patent rights.
+ */
+
 package utils
 
 import (
@@ -77,7 +86,7 @@ func (w *DailyRotatingWriter) Log_Eraser_Process() {
 
 		files, err := os.ReadDir(w.dir)
 		if err != nil {
-			log.Printf("error reading log dir: %w", err)
+			log.Printf("error reading log dir: %v", err)
 		}
 
 		cutoff := time.Now().AddDate(0, -global.Config__.Log_Retention, 0)

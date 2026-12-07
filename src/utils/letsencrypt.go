@@ -1,3 +1,12 @@
+/*
+ * Copyright (c) 2024-2026 Identity Plus, Inc.
+ * SPDX-License-Identifier: BSD-3-Clause-Clear
+ *
+ * Part of the Identity Plus mTLS Gateway. Use of this source code is governed by the Clear BSD
+ * License, found in the LICENSE file at the root of this repository.
+ * The license grants no patent rights.
+ */
+
 package utils
 
 import (
@@ -11,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"identity.plus/mtls-gw/files"
 	"identity.plus/mtls-gw/global"
 )
 
@@ -79,35 +89,15 @@ func Issue_Lets_Encrypt_Cert(domain string, staging bool, force bool, dry_run bo
 
 	cmd := exec.Command("certbot", args...)
 
-	// Capture stdout and stderr
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return "Let's Encrypt Certbot failed. More details are available in the logs."
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return "Let's Encrypt Certbot failed. More details are available in the logs."
-	}
-
-	// Full output buffer (also streamed to log writer)
+	// The output goes to the logs and to a buffer, read after Wait. Writers (not pipes): Wait
+	// returns only once all the output has been written, so the buffer is complete.
 	var output bytes.Buffer
+	certbot_output := io.MultiWriter(Log_Writer, &output)
+	cmd.Stdout = certbot_output
+	cmd.Stderr = certbot_output
 
-	// Live copy to logs + capture to buffer
-	multiOut := io.MultiWriter(Log_Writer, &output)
-	multiErr := io.MultiWriter(Log_Writer, &output)
-
-	go io.Copy(multiOut, stdout)
-	go io.Copy(multiErr, stderr)
-
-	// Start the process
-	if err := cmd.Start(); err != nil {
-		return "Let's Encrypt Certbot failed. More details are available in the logs."
-	}
-
-	// Wait for exit
-	err = cmd.Wait()
-
-	if err != nil {
+	if err := cmd.Run(); err != nil {
+		log.Printf("certbot failed for %s: %v", domain, err)
 		return "Let's Encrypt Certbot failed. More details are available in the logs."
 	}
 
@@ -115,16 +105,20 @@ func Issue_Lets_Encrypt_Cert(domain string, staging bool, force bool, dry_run bo
 
 	if strings.Contains(outStr, "Successfully received certificate") {
 
-		err := CopyFile("/etc/letsencrypt/live/"+domain+"/fullchain.pem", global.Config__.DataDirectory+"/letsencrypt/"+domain+"/service-id/"+domain+".cer")
-		if err != nil {
-			log.Printf("Unable to copy certificate file: %s", err.Error())
-			return "Unable to copy certificate files. More details are available in the logs."
-		}
+		// each file is replaced in one step (never half written), the key first and readable by
+		// the gateway's user only
+		target := global.Config__.DataDirectory + "/letsencrypt/" + domain + "/service-id/" + domain
 
-		err = CopyFile("/etc/letsencrypt/live/"+domain+"/privkey.pem", global.Config__.DataDirectory+"/letsencrypt/"+domain+"/service-id/"+domain+".key")
+		err := files.Copy_File_Atomically("/etc/letsencrypt/live/"+domain+"/privkey.pem", target+".key", 0o600)
 		if err != nil {
 			log.Printf("Unable to copy key file: %s", err.Error())
 			return "Unable to copy key files. More details are available in the logs."
+		}
+
+		err = files.Copy_File_Atomically("/etc/letsencrypt/live/"+domain+"/fullchain.pem", target+".cer", 0o644)
+		if err != nil {
+			log.Printf("Unable to copy certificate file: %s", err.Error())
+			return "Unable to copy certificate files. More details are available in the logs."
 		}
 
 		return "renewed"
